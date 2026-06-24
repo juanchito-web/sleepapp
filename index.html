@@ -1,0 +1,1029 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no"/>
+<title>Alarma Inteligente · Huawei Fit 4 Pro</title>
+<script src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone@7.24.0/babel.min.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{min-height:100%;background:#05080f;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;-webkit-tap-highlight-color:transparent;overscroll-behavior:none}
+input,button{font-family:inherit}
+input[type=time]{color-scheme:dark}
+#ld{position:fixed;inset:0;background:#05080f;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;z-index:9999}
+@keyframes rng{0%,100%{transform:rotate(-14deg)}50%{transform:rotate(14deg)}}
+@keyframes pls{0%,100%{opacity:.4;transform:scale(.95)}50%{opacity:1;transform:scale(1.06)}}
+@keyframes fdi{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+@keyframes spn{to{transform:rotate(360deg)}}
+@keyframes blink{0%,100%{opacity:1}50%{opacity:.3}}
+@keyframes wave{0%,100%{transform:scaleY(.35)}50%{transform:scaleY(1)}}
+.rng{animation:rng .38s ease-in-out infinite;display:inline-block}
+.pls{animation:pls 2.5s ease-in-out infinite}
+.fdi{animation:fdi .28s ease}
+.spn{animation:spn 1.1s linear infinite;display:inline-block}
+.blink{animation:blink 1.4s ease-in-out infinite}
+</style>
+</head>
+<body>
+<div id="ld"><div class="spn" style="font-size:30px">🌙</div><div style="font-size:12px;color:#475569">Cargando…</div></div>
+<div id="root"></div>
+<script type="text/babel" data-presets="react">
+document.getElementById("ld").style.display="none";
+const {useState,useEffect,useRef,useCallback}=React;
+
+/* ─── ALGORITMO DE ETAPAS DE SUEÑO (mejorado v2) ────────────────────────
+   Cambios vs v1:
+   · Umbral "despierto" subió de 93% → 97% del basal
+   · Zona gris (90-97%) → siempre "despierto" (antes era "ligero" por defecto)
+   · "Sueño ligero" requiere FC < 90% del basal (antes 93%)
+   · "Sueño profundo" requiere FC < 82% del basal (antes 85%)
+   · Se aplica SOLO tras el período de adaptación inicial (15 min)
+   ─────────────────────────────────────────────────────────────────────── */
+function estimarEtapaRaw(ventana, basal){
+  if(!ventana||ventana.length<4||!basal) return "despierto";
+  const avg = ventana.reduce((s,v)=>s+v,0)/ventana.length;
+  const ratio = avg/basal;
+  let r=0; for(let i=1;i<ventana.length;i++) r+=(ventana[i]-ventana[i-1])**2;
+  const hrv = Math.sqrt(r/(ventana.length-1));
+
+  // Despierto: FC >= 97% del basal — zona segura ampliada
+  if(ratio>=0.97) return "despierto";
+
+  // Sueño profundo: FC <= 82% del basal + HRV muy baja y estable
+  if(ratio<=0.82 && hrv<=3.0) return "profundo";
+
+  // Fase REM: FC moderada-baja pero HRV elevada (actividad cerebral)
+  if(ratio<0.90 && hrv>=5.0) return "rem";
+
+  // Sueño ligero: FC entre 82-90% del basal (bajó claramente del basal)
+  if(ratio<0.90) return "ligero";
+
+  // Zona gris 90-97%: quedarse quieto despierto cae aquí → conservadoramente "despierto"
+  return "despierto";
+}
+
+function leerFC(dv){ return (dv.getUint8(0)&1)?dv.getUint16(1,true):dv.getUint8(1); }
+
+function alarmaOptima(dormir, finVentana){
+  try{
+    const[sh,sm]=dormir.split(":").map(Number);
+    const[eh,em]=finVentana.split(":").map(Number);
+    let sl=sh*60+sm+15, en=eh*60+em; // +15 min promedio para quedarse dormido
+    if(en<=sl) en+=1440;
+    const opt=(sl+Math.floor((en-sl)/90)*90)%1440;
+    return`${String(Math.floor(opt/60)).padStart(2,"0")}:${String(opt%60).padStart(2,"0")}`;
+  }catch{ return"--:--"; }
+}
+
+/* ─── HORA ACTUAL ────────────────────────────────────────────────────── */
+function horaHH(date){ return String(date.getHours()).padStart(2,"0")+":"+String(date.getMinutes()).padStart(2,"0"); }
+function horaEnN(minutosExtra){
+  const d=new Date(); d.setMinutes(d.getMinutes()+minutosExtra); return horaHH(d);
+}
+
+/* ─── METADATOS DE ETAPAS ────────────────────────────────────────────── */
+const ETAPAS = {
+  despierto:{ label:"Despierto",      color:"#94a3b8", icon:"👁️",  desc:"FC cercana al basal"      },
+  ligero:   { label:"Sueño Ligero",   color:"#38bdf8", icon:"🌙",  desc:"FC 7-12% bajo basal"      },
+  profundo: { label:"Sueño Profundo", color:"#818cf8", icon:"💤",  desc:"FC 15-18% bajo basal"     },
+  rem:      { label:"Fase REM",       color:"#c084fc", icon:"🌀",  desc:"FC variable, HRV alta"    },
+};
+
+/* ─── MINI-GRÁFICA SVG ───────────────────────────────────────────────── */
+function GraficaFC({datos}){
+  if(!datos||datos.length<2) return null;
+  const W=400,H=70,P=5;
+  const vals=datos.map(d=>d.fc);
+  const mn=Math.min(...vals)-3, mx=Math.max(...vals)+3, rng=mx-mn||1;
+  const pts=vals.map((v,i)=>`${(i/(vals.length-1))*W},${H-P-((v-mn)/rng)*(H-P*2)}`).join(" ");
+  return(
+    <svg viewBox={`0 0 ${W} ${H}`} style={{width:"100%",height:H}} preserveAspectRatio="none">
+      <polyline points={pts} fill="none" stroke="#f87171" strokeWidth="2.5"
+        strokeLinejoin="round" strokeLinecap="round"/>
+    </svg>
+  );
+}
+
+function BarrasEtapas({historial}){
+  if(!historial||historial.length<3) return null;
+  return(
+    <div style={{display:"flex",height:16,borderRadius:6,overflow:"hidden",gap:1}}>
+      {historial.map((h,i)=>(
+        <div key={i} style={{flex:1,background:ETAPAS[h.etapa]?.color||"#818cf8",opacity:.85}}/>
+      ))}
+    </div>
+  );
+}
+
+function BarrasSonido(){
+  return(
+    <div style={{display:"flex",gap:3,height:26,alignItems:"flex-end",justifyContent:"center"}}>
+      {[1.0,1.6,2.0,1.6,1.0,2.0,1.5].map((d,i)=>(
+        <div key={i} style={{width:4,background:"#c084fc",borderRadius:2,height:"100%",
+          animation:`wave ${d}s ease-in-out ${i*0.1}s infinite`}}/>
+      ))}
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+   COMPONENTE PRINCIPAL
+══════════════════════════════════════════════════════════════════════ */
+function App(){
+  /* ── UI ── */
+  const[tab,setTab]=useState(2); // 0=Monitor 1=Alarma 2=Conectar
+  const[fase,setFase]=useState("idle");
+  // idle | conectando | reconectando | calibrando | monitoreando | error
+
+  /* ── Datos del reloj ── */
+  const[fcActual,setFcActual]=useState(null);
+  const[basal,setBasal]=useState(null);
+  const[calibPct,setCalibPct]=useState(0);
+  const[etapa,setEtapa]=useState("despierto");
+  const[histFC,setHistFC]=useState([]);
+  const[histEtapas,setHistEtapas]=useState([]);
+  const[hrv,setHrv]=useState(null);
+  const[reintentos,setReintentos]=useState(0);
+  const[minutosSinicio,setMinutosSinicio]=useState(0); // minutos desde inicio de monitoreo
+  const[etapaConfirmada,setEtapaConfirmada]=useState("despierto"); // etapa con filtros aplicados
+
+  /* ── Reloj ── */
+  const[nombreReloj,setNombreReloj]=useState("");
+  const[wlActivo,setWlActivo]=useState(false);
+  const[errMsg,setErrMsg]=useState("");
+
+  /* ── Alarma ── */
+  // Al abrir la app: hora de dormir = ahora, ventana = 7-7.5 h después
+  const[horaDormir,setHoraDormir]=useState(()=>horaHH(new Date()));
+  const[inicioVentana,setInicioVentana]=useState(()=>horaEnN(7*60));
+  const[finVentana,setFinVentana]=useState(()=>horaEnN(7*60+30));
+  const[alarmaOn,setAlarmaOn]=useState(true);
+  const[alarmaOpt,setAlarmaOpt]=useState("--:--");
+  const[alarmaDisparada,setAlarmaDisparada]=useState(false);
+  const[reporte,setReporte]=useState(null);
+
+  /* ── REFS (para callbacks sin closures obsoletas) ── */
+  const alarmaRef=useRef(true);
+  const ivRef=useRef("07:00"), fvRef=useRef("07:30");
+  const calibBuf=useRef([]);
+  const basalRef=useRef(null);
+  const ventanaFC=useRef([]); // últimas N lecturas de FC
+  const disparadaRef=useRef(false);
+  const cntLigeroRef=useRef(0);
+  const tickRef=useRef(0);
+  const audioRef=useRef(null);
+  const wlRef=useRef(null);
+  const dispositivoRef=useRef(null);
+  const charRef=useRef(null);
+  const servidorRef=useRef(null);
+  const reconectandoRef=useRef(false);
+  const minutosRef=useRef(0);          // tiempo desde inicio monitoreo
+  const consecutivoLigeroRef=useRef(0); // lecturas consecutivas en "ligero"
+  const minutosIvRef=useRef(null);
+  const silentSrcRef=useRef(null);   // audio silencioso para mantener app viva      // intervalo del contador de minutos
+  const adaptBuf=useRef([]);            // lecturas acumuladas durante adaptación
+  const BUFFER_MIN=15;                  // minutos de adaptación inicial
+  const CONSEC_LIGERO=3;                // lecturas consecutivas para confirmar "ligero"
+  const CONSEC_ALARMA=2;                // lecturas confirmadas "ligero" para disparar alarma
+
+  /* ── Sincronizar refs con estado ── */
+  useEffect(()=>{alarmaRef.current=alarmaOn;},[alarmaOn]);
+  useEffect(()=>{ivRef.current=inicioVentana;},[inicioVentana]);
+  useEffect(()=>{fvRef.current=finVentana;},[finVentana]);
+  useEffect(()=>setAlarmaOpt(alarmaOptima(horaDormir,finVentana)),[horaDormir,finVentana]);
+  useEffect(()=>()=>limpiarTodo(),[]);
+
+  // Notificación persistente en el panel cuando la alarma está activa
+  useEffect(()=>{
+    if(Notification.permission!=="granted") return;
+    const actualizar=async()=>{
+      try{
+        const reg=await navigator.serviceWorker.ready;
+        if(alarmaOn&&(fase==="monitoreando"||fase==="calibrando")){
+          reg.active?.postMessage({
+            type:"SHOW_STATUS",
+            title:"🌙 Alarma de sueño activa",
+            body:`Despertar entre las ${inicioVentana} y las ${finVentana}`,
+          });
+        }else{
+          reg.active?.postMessage({type:"CLOSE_STATUS"});
+        }
+      }catch{}
+    };
+    actualizar();
+  },[alarmaOn,fase,inicioVentana,finVentana]);
+
+  // Notificación persistente en el panel cuando la alarma está activa
+  useEffect(()=>{
+    if(Notification.permission!=="granted") return;
+    const actualizar=async()=>{
+      try{
+        const reg=await navigator.serviceWorker.ready;
+        if(alarmaOn&&(fase==="monitoreando"||fase==="calibrando")){
+          reg.active?.postMessage({
+            type:"SHOW_STATUS",
+            title:"🌙 Alarma de sueño activa",
+            body:`Despertar entre las ${inicioVentana} y las ${finVentana} · App en segundo plano`,
+          });
+        }else{
+          reg.active?.postMessage({type:"CLOSE_STATUS"});
+        }
+      }catch{}
+    };
+    actualizar();
+  },[alarmaOn,fase,inicioVentana,finVentana]);
+
+  // Contador de minutos + modo segundo plano al iniciar monitoreo
+  useEffect(()=>{
+    if(fase==="monitoreando"){
+      minutosRef.current=0;
+      setMinutosSinicio(0);
+      minutosIvRef.current=setInterval(()=>{
+        minutosRef.current++;
+        setMinutosSinicio(m=>m+1);
+      },60000);
+      iniciarSegundoPlano(); // mantener app viva con pantalla apagada
+    }else{
+      clearInterval(minutosIvRef.current);
+      if(fase==="idle") detenerSegundoPlano();
+    }
+    return()=>clearInterval(minutosIvRef.current);
+  },[fase]);
+
+  // Si la app va a segundo plano, asegurarse de que el audio silencioso siga activo
+  useEffect(()=>{
+    const handler=()=>{
+      if(document.hidden&&fase==="monitoreando") iniciarSegundoPlano();
+    };
+    document.addEventListener("visibilitychange",handler);
+    return()=>document.removeEventListener("visibilitychange",handler);
+  },[fase]);
+
+  /* ─── LIMPIEZA ─────────────────────────────────────────────────────── */
+  function limpiarTodo(){
+    liberarWakeLock();
+    if(charRef.current){try{charRef.current.stopNotifications();}catch{}charRef.current=null;}
+    if(dispositivoRef.current?.gatt?.connected){try{dispositivoRef.current.gatt.disconnect();}catch{}}
+  }
+
+  /* ─── WAKE LOCK ────────────────────────────────────────────────────── */
+  async function adquirirWakeLock(){
+    if(!("wakeLock"in navigator))return;
+    try{
+      wlRef.current=await navigator.wakeLock.request("screen");
+      setWlActivo(true);
+      wlRef.current.addEventListener("release",()=>setWlActivo(false));
+    }catch{}
+  }
+  function liberarWakeLock(){
+    if(wlRef.current){try{wlRef.current.release();}catch{}wlRef.current=null;}
+    setWlActivo(false);
+  }
+
+  /* ─── AUDIO ────────────────────────────────────────────────────────── */
+  function iniciarAudio(){
+    if(!audioRef.current)
+      audioRef.current=new(window.AudioContext||window.webkitAudioContext)();
+  }
+
+  // Audio silencioso en loop — evita que Android suspenda la app con pantalla apagada
+  function iniciarSegundoPlano(){
+    try{
+      const ctx=audioRef.current; if(!ctx||silentSrcRef.current)return;
+      const buf=ctx.createBuffer(1,ctx.sampleRate*2,ctx.sampleRate);
+      const src=ctx.createBufferSource();
+      src.buffer=buf; src.loop=true;
+      const gain=ctx.createGain(); gain.gain.value=0.001;
+      src.connect(gain); gain.connect(ctx.destination); src.start();
+      silentSrcRef.current=src;
+      if("mediaSession" in navigator){
+        navigator.mediaSession.metadata=new MediaMetadata({
+          title:"🌙 Alarma de sueño activa",
+          artist:"Monitoreando frecuencia cardíaca...",
+          album:"Alarma Inteligente",
+        });
+        navigator.mediaSession.playbackState="playing";
+      }
+    }catch(e){}
+  }
+
+  function detenerSegundoPlano(){
+    try{silentSrcRef.current?.stop();silentSrcRef.current=null;}catch{}
+    try{if("mediaSession" in navigator)navigator.mediaSession.playbackState="paused";}catch{}
+  }
+
+  const tocarAlarma=useCallback(()=>{
+    const ctx=audioRef.current; if(!ctx)return;
+    // Vibrar el teléfono (funciona incluso en silencio)
+    if(navigator.vibrate) navigator.vibrate([700,200,700,200,700,200,700]);
+    // Compresor dinámico para maximizar el volumen dentro del canal multimedia
+    const comp=ctx.createDynamicsCompressor();
+    comp.threshold.value=-6; comp.knee.value=3;
+    comp.ratio.value=20; comp.attack.value=0; comp.release.value=0.1;
+    comp.connect(ctx.destination);
+    [523.25,659.25,783.99,1046.5,1318.5].forEach((f,i)=>{
+      const o=ctx.createOscillator(),g=ctx.createGain();
+      o.connect(g); g.connect(comp);
+      o.frequency.value=f; o.type="sine";
+      const t=ctx.currentTime+i*0.22;
+      g.gain.setValueAtTime(0,t);
+      g.gain.linearRampToValueAtTime(1.0,t+0.05); // ganancia máxima
+      g.gain.exponentialRampToValueAtTime(0.001,t+1.3);
+      o.start(t); o.stop(t+1.4);
+    });
+  },[]);
+
+  const disparar=useCallback(async()=>{
+    if(disparadaRef.current)return;
+    disparadaRef.current=true;
+    setAlarmaDisparada(true);
+    tocarAlarma();
+    // Cerrar notificación de estado y mostrar alarma
+    try{
+      const reg=await navigator.serviceWorker.ready;
+      reg.active?.postMessage({type:"CLOSE_STATUS"});
+    }catch{}
+    // Notificación del sistema — usa volumen de notificaciones de Android
+    // y aparece en pantalla de bloqueo incluso si la app está en segundo plano
+    if(Notification.permission==="granted"){
+      try{
+        new Notification("🌙 ¡Momento ideal para despertar!",{
+          body:"Estás en sueño ligero — levántate ahora para sentirte genial",
+          icon:"icon-192.png",
+          tag:"alarma-sueno",
+          requireInteraction:true,
+          vibrate:[600,200,600,200,600,200,600],
+        });
+      }catch{}
+    }
+    const iv=setInterval(tocarAlarma,5000);
+    setTimeout(()=>clearInterval(iv),300000);
+  },[tocarAlarma]);
+
+  /* ─── PROCESAR LECTURA DE FC ────────────────────────────────────────
+     Esta función se llama cada vez que el reloj envía un dato de FC.
+     Puede ser cada pocos segundos (medición manual) o cada 1-2 min
+     (monitoreo continuo). Toda la lógica usa refs para evitar
+     closures obsoletas dentro del listener de BLE.
+  ─────────────────────────────────────────────────────────────────── */
+  const procesarFC=useCallback((fc)=>{
+    if(!fc||fc<25||fc>220)return;
+    tickRef.current++;
+    setFcActual(fc);
+    setHistFC(h=>[...h.slice(-90),{t:tickRef.current,fc}]);
+
+    /* ── CALIBRACIÓN INICIAL: 3 lecturas para arrancar ──────────────────────
+       Tras esas 3 lecturas pasa a "monitoreando" y durante los 15 min de
+       adaptación sigue actualizando el basal con cada nueva lectura,
+       tomando la media recortada de todas las lecturas acumuladas.
+    ── */
+    if(calibBuf.current.length<3){
+      calibBuf.current.push(fc);
+      setCalibPct(Math.round(calibBuf.current.length/3*100));
+      if(calibBuf.current.length===3){
+        const b=Math.round(calibBuf.current.reduce((a,v)=>a+v,0)/3);
+        basalRef.current=b;
+        setBasal(b);
+        adaptBuf.current=[...calibBuf.current];
+        setFase("monitoreando");
+        setTab(0);
+      }
+      return;
+    }
+
+    /* ── ADAPTACIÓN CONTINUA: durante los 15 min de buffer, actualizar basal ──
+       Acumula todas las lecturas y recalcula con media recortada (quita
+       el 10% superior e inferior para ignorar picos y valles anómalos).
+    ── */
+    if(minutosRef.current<BUFFER_MIN){
+      adaptBuf.current.push(fc);
+      if(adaptBuf.current.length>=4){
+        const s=[...adaptBuf.current].sort((a,b)=>a-b);
+        const trim=Math.max(1,Math.floor(s.length*0.1));
+        const t=s.slice(trim,s.length-trim);
+        const newBasal=Math.round(t.reduce((a,v)=>a+v,0)/t.length);
+        if(newBasal!==basalRef.current){
+          basalRef.current=newBasal;
+          setBasal(newBasal);
+        }
+      }
+    }
+
+    /* ── ESTIMACIÓN DE ETAPA (con filtros anti-falsos positivos) ── */
+    ventanaFC.current=[...ventanaFC.current.slice(-12),fc];
+    const etRaw=estimarEtapaRaw(ventanaFC.current,basalRef.current);
+
+    // Calcular HRV para mostrar en UI
+    if(ventanaFC.current.length>2){
+      let r=0;const w=ventanaFC.current;
+      for(let i=1;i<w.length;i++) r+=(w[i]-w[i-1])**2;
+      setHrv(Math.round(Math.sqrt(r/(w.length-1))*10)/10);
+    }
+
+    // FILTRO 1: período de adaptación — primeros 15 min siempre "despierto"
+    let etFinal;
+    if(minutosRef.current<BUFFER_MIN){
+      etFinal="despierto";
+      consecutivoLigeroRef.current=0;
+    }
+    // FILTRO 2: lecturas consecutivas — "ligero" requiere 3 lecturas seguidas
+    else if(etRaw==="ligero"){
+      consecutivoLigeroRef.current++;
+      etFinal=consecutivoLigeroRef.current>=CONSEC_LIGERO?"ligero":"despierto";
+    }
+    else{
+      consecutivoLigeroRef.current=0;
+      etFinal=etRaw;
+    }
+
+    setEtapa(etFinal);
+    setEtapaConfirmada(etFinal);
+    setHistEtapas(h=>[...h.slice(-90),{etapa:etFinal,fc}]);
+
+    /* ── COMPROBAR ALARMA ── */
+    if(alarmaRef.current&&!disparadaRef.current&&minutosRef.current>=BUFFER_MIN){
+      const now=new Date();
+      const nowMin=now.getHours()*60+now.getMinutes();
+      const[ih,im]=ivRef.current.split(":").map(Number);
+      const[fh,fm]=fvRef.current.split(":").map(Number);
+      const ini=ih*60+im, fin=fh*60+fm;
+      const enVentana=ini<=fin?(nowMin>=ini&&nowMin<=fin):(nowMin>=ini||nowMin<=fin);
+
+      if(enVentana && etFinal==="ligero"){
+        if(++cntLigeroRef.current>=CONSEC_ALARMA) disparar();
+      } else if(etFinal!=="ligero"){
+        cntLigeroRef.current=0;
+      }
+    }
+  },[disparar]);
+
+  /* ─── AUTO-RECONEXIÓN ───────────────────────────────────────────────
+     Cuando el reloj se desconecta (pantalla del reloj apagada,
+     Huawei Health intentó reconectar, etc.) reintentamos hasta 5 veces
+     con espera exponencial entre intentos.
+  ─────────────────────────────────────────────────────────────────── */
+  const reconectar=useCallback(async(device)=>{
+    if(reconectandoRef.current)return;
+    reconectandoRef.current=true;
+    setFase("reconectando");
+
+    let intento=0;
+    while(intento<5){
+      intento++;
+      setReintentos(intento);
+      try{
+        await new Promise(r=>setTimeout(r,1500*intento)); // espera creciente
+        const servidor=await device.gatt.connect();
+        servidorRef.current=servidor;
+        const svc=await servidor.getPrimaryService("heart_rate");
+        const ch=await svc.getCharacteristic("heart_rate_measurement");
+        await ch.startNotifications();
+        charRef.current=ch;
+        ch.addEventListener("characteristicvaluechanged",e=>procesarFC(leerFC(e.target.value)));
+        reconectandoRef.current=false;
+        setReintentos(0);
+        // Retomar la fase correcta
+        setFase(calibBuf.current.length<8?"calibrando":"monitoreando");
+        return;
+      }catch{
+        // seguir intentando
+      }
+    }
+    // Agotados los intentos
+    reconectandoRef.current=false;
+    setFase("error");
+    setErrMsg("No se pudo reconectar el reloj. Mantén el reloj cerca e intenta de nuevo.");
+  },[procesarFC]);
+
+  /* ─── CONECTAR RELOJ ────────────────────────────────────────────── */
+  const conectar=async()=>{
+    iniciarAudio();
+    // Pedir permiso de notificaciones (para que la alarma suene
+    // con volumen de notificaciones, no solo multimedia)
+    if(Notification.permission==="default"){
+      try{ await Notification.requestPermission(); }catch{}
+    }
+    setFase("conectando");
+    setErrMsg("");
+    calibBuf.current=[];
+    ventanaFC.current=[];
+    basalRef.current=null;
+    disparadaRef.current=false;
+    cntLigeroRef.current=0;
+    tickRef.current=0;
+
+    setCalibPct(0);setBasal(null);setFcActual(null);
+    setHistFC([]);setHistEtapas([]);setAlarmaDisparada(false);
+    setReporte(null);setEtapa("despierto");setHrv(null);setReintentos(0);
+
+    try{
+      /* Solo mostrar dispositivos con nombre HUAWEI/Huawei/Honor */
+      const dispositivo=await navigator.bluetooth.requestDevice({
+        filters:[
+          {namePrefix:"HUAWEI"},
+          {namePrefix:"Huawei"},
+          {namePrefix:"Honor"},
+          {namePrefix:"FIT"},
+        ],
+        optionalServices:["heart_rate","battery_service"],
+      });
+
+      dispositivoRef.current=dispositivo;
+      setNombreReloj(dispositivo.name??"Huawei Watch");
+
+      /* Listener de desconexión → auto-reconexión */
+      dispositivo.addEventListener("gattserverdisconnected",()=>{
+        if(reconectandoRef.current)return;
+        reconectar(dispositivo);
+      });
+
+      const servidor=await dispositivo.gatt.connect();
+      servidorRef.current=servidor;
+
+      /* Obtener servicio HR estándar (UUID 0x180D) */
+      let svc;
+      try{svc=await servidor.getPrimaryService("heart_rate");}
+      catch{
+        throw new Error(
+          "El reloj no expone el servicio de FC estándar.\n"+
+          "Asegúrate de: 1) Cerrar Huawei Health, "+
+          "2) Activar monitoreo continuo de FC en el reloj, "+
+          "3) Intentar de nuevo."
+        );
+      }
+
+      const ch=await svc.getCharacteristic("heart_rate_measurement");
+      await ch.startNotifications();
+      charRef.current=ch;
+      ch.addEventListener("characteristicvaluechanged",e=>procesarFC(leerFC(e.target.value)));
+
+      setFase("calibrando");
+      await adquirirWakeLock();
+
+    }catch(err){
+      if(err.name==="NotFoundError"){
+        setFase("idle"); // Usuario canceló
+      }else{
+        setErrMsg(err.message||"No se pudo conectar. Sigue los pasos de preparación.");
+        setFase("error");
+      }
+    }
+  };
+
+  /* ─── DESCONECTAR ───────────────────────────────────────────────── */
+  const desconectar=()=>{
+    reconectandoRef.current=false;
+    limpiarTodo();
+    setFase("idle");setNombreReloj("");
+    setFcActual(null);setBasal(null);setCalibPct(0);
+    setEtapa("despierto");setHistFC([]);setHistEtapas([]);
+    setAlarmaDisparada(false);setReporte(null);
+    setHrv(null);setReintentos(0);disparadaRef.current=false;
+    minutosRef.current=0;consecutivoLigeroRef.current=0;
+    adaptBuf.current=[];calibBuf.current=[];
+    setMinutosSinicio(0);
+    detenerSegundoPlano();
+  };
+
+  const cerrarAlarma=()=>{
+    setAlarmaDisparada(false);
+    setReporte({
+      etapa: ETAPAS[etapa]?.label||etapa,
+      calidad: etapa==="ligero"?"Excelente ⭐️":etapa==="rem"?"Buena 😊":"Correcta 😴",
+      lecturas: tickRef.current,
+    });
+  };
+
+  /* ─── DERIVADAS ─────────────────────────────────────────────────── */
+  const etaMeta=ETAPAS[etapa]||ETAPAS.despierto;
+  const pctFC=basal&&fcActual?Math.round((fcActual/basal)*100):null;
+
+  const card=(ex={})=>({background:"rgba(255,255,255,.045)",borderRadius:16,border:"1px solid rgba(255,255,255,.07)",...ex});
+  const boton=(bg,sh="",ex={})=>({width:"100%",padding:15,borderRadius:13,border:"none",background:bg,
+    color:"#fff",fontSize:14,fontWeight:800,cursor:"pointer",boxShadow:sh,fontFamily:"inherit",...ex});
+
+  /* ══════════════════════════════════════════════════════════════════
+     RENDER
+  ══════════════════════════════════════════════════════════════════ */
+  return(
+    <div style={{minHeight:"100vh",background:"linear-gradient(165deg,#05080f 0%,#090c2e 40%,#100728 75%,#05080f 100%)",paddingBottom:110}}>
+
+      {/* HEADER */}
+      <div style={{textAlign:"center",padding:"22px 18px 0"}}>
+        <div style={{fontSize:27,marginBottom:3}}>🌙</div>
+        <h1 style={{margin:"0 0 3px",fontSize:20,fontWeight:900,letterSpacing:-.5}}>Alarma Inteligente</h1>
+        <div style={{fontSize:11,color:"#475569",minHeight:14}}>
+          {fase==="monitoreando"&&nombreReloj&&<>🔵 <strong style={{color:"#38bdf8"}}>{nombreReloj}</strong> · {tickRef.current} lecturas{wlActivo&&" · 🔆 pantalla activa"}</>}
+          {fase==="calibrando"&&"📡 Calibrando frecuencia cardíaca basal…"}
+          {fase==="reconectando"&&<span className="blink">🔄 Reconectando… (intento {reintentos}/5)</span>}
+          {fase==="conectando"&&<><span className="spn">⚙️</span> Buscando reloj…</>}
+          {(fase==="idle"||fase==="error")&&"Huawei Fit 4 Pro · Detección por FC"}
+          {fase==="monitoreando"&&silentSrcRef.current&&<span style={{color:"#34d399"}}> · 🌑 Funciona con pantalla apagada</span>}
+        </div>
+      </div>
+
+      {/* TABS */}
+      <div style={{display:"flex",margin:"16px 13px 0",gap:3,background:"rgba(255,255,255,.04)",borderRadius:13,padding:4,border:"1px solid rgba(255,255,255,.06)"}}>
+        {["📊 Monitor","⚙️ Alarma","📱 Reloj"].map((t,i)=>(
+          <button key={i} onClick={()=>setTab(i)} style={{flex:1,padding:"8px 2px",border:"none",borderRadius:9,fontFamily:"inherit",cursor:"pointer",
+            background:tab===i?"linear-gradient(135deg,#4f46e5,#7c3aed)":"transparent",
+            color:tab===i?"#fff":"#64748b",fontSize:12,fontWeight:tab===i?700:400,
+            boxShadow:tab===i?"0 2px 10px #6366f144":"none",transition:"all .2s"}}>{t}</button>
+        ))}
+      </div>
+
+      {/* ════ TAB 0: MONITOR ════ */}
+      {tab===0&&<div style={{padding:"14px 13px 0"}} className="fdi">
+
+        {(fase==="idle"||fase==="error")&&<div style={{...card(),padding:28,textAlign:"center"}}>
+          <div style={{fontSize:52,marginBottom:14}}>⌚</div>
+          <p style={{fontSize:14,fontWeight:600,marginBottom:8}}>Reloj no conectado</p>
+          <p style={{fontSize:12,color:"#64748b",lineHeight:1.6,marginBottom:20}}>
+            Ve a <span onClick={()=>setTab(2)} style={{color:"#818cf8",cursor:"pointer",textDecoration:"underline"}}>📱 Reloj</span> para vincular tu Huawei Fit 4 Pro y comenzar el monitoreo.
+          </p>
+        </div>}
+
+        {(fase==="conectando"||fase==="reconectando")&&<div style={{...card(),padding:26,textAlign:"center"}}>
+          <div className="spn" style={{fontSize:48,marginBottom:12}}>⚙️</div>
+          <h3 style={{margin:"0 0 8px",color:"#818cf8"}}>
+            {fase==="conectando"?"Conectando al reloj…":"Reconectando automáticamente…"}
+          </h3>
+          <p style={{fontSize:12,color:"#64748b",lineHeight:1.6}}>
+            {fase==="reconectando"&&`Intento ${reintentos} de 5. Mantén el reloj cerca del teléfono.`}
+          </p>
+        </div>}
+
+        {fase==="calibrando"&&<div style={{...card({borderColor:"rgba(248,113,113,.2)"}),padding:26,textAlign:"center"}}>
+          <div className="pls" style={{fontSize:50,marginBottom:10}}>❤️</div>
+          <h3 style={{margin:"0 0 6px",color:"#f87171"}}>Calibrando FC basal</h3>
+          <p style={{fontSize:12,color:"#94a3b8",lineHeight:1.6,marginBottom:16}}>
+            Quédate quieto y relájate. Solo necesitamos 3 lecturas iniciales — luego el basal seguirá ajustándose durante 15 minutos.
+          </p>
+          <div style={{background:"rgba(255,255,255,.06)",borderRadius:8,height:9,overflow:"hidden",marginBottom:6}}>
+            <div style={{height:"100%",width:`${calibPct}%`,background:"linear-gradient(90deg,#f87171,#fb923c)",borderRadius:8,transition:"width .5s"}}/>
+          </div>
+          <div style={{fontSize:11,color:"#64748b",marginBottom:10}}>{calibPct}% — {calibBuf.current.length}/3 lecturas iniciales</div>
+          {fcActual&&<div style={{fontSize:40,fontWeight:900,color:"#f87171"}}>{fcActual} <span style={{fontSize:13,fontWeight:400,color:"#64748b"}}>bpm</span></div>}
+          <p style={{marginTop:14,fontSize:11,color:"#475569",lineHeight:1.5}}>
+            💡 Si tarda mucho: en el reloj, abre la app de Frecuencia Cardíaca y deja que mida activamente.
+          </p>
+        </div>}
+
+        {(fase==="monitoreando"||fase==="reconectando")&&histFC.length>0&&<>
+
+          {/* Etapa hero */}
+          <div style={{borderRadius:18,padding:"18px 16px",textAlign:"center",marginBottom:12,
+            background:"linear-gradient(135deg,rgba(12,9,55,.95),rgba(5,8,15,.98))",
+            border:`1.5px solid ${etaMeta.color}30`,boxShadow:`0 0 32px ${etaMeta.color}12`}}>
+            <div style={{fontSize:10,color:"#475569",letterSpacing:2,textTransform:"uppercase",marginBottom:6}}>Etapa detectada</div>
+            <div className="pls" style={{fontSize:16,color:etaMeta.color,fontWeight:700,marginBottom:4}}>{etaMeta.icon}  {etaMeta.label}</div>
+            <div style={{fontSize:11,color:"#334155",marginBottom:14}}>{etaMeta.desc}</div>
+            {fase==="reconectando"&&<div className="blink" style={{fontSize:11,color:"#fbbf24",marginBottom:10}}>🔄 Reconectando reloj…</div>}
+
+            {/* FC actual grande */}
+            <div style={{fontSize:46,fontWeight:900,color:etaMeta.color,letterSpacing:-1}}>
+              {fcActual??"-"}
+            </div>
+            <div style={{fontSize:12,color:"#475569",marginTop:2}}>bpm</div>
+
+            {/* Barra de % vs basal */}
+            {pctFC&&<div style={{marginTop:12}}>
+              <div style={{fontSize:10,color:"#475569",marginBottom:4}}>
+                {pctFC}% de tu FC basal ({basal} bpm)
+              </div>
+              <div style={{background:"rgba(255,255,255,.06)",borderRadius:6,height:6,overflow:"hidden"}}>
+                <div style={{height:"100%",width:`${Math.min(pctFC,120)}%`,maxWidth:"100%",
+                  background:etapa==="profundo"?"#818cf8":etapa==="ligero"?"#38bdf8":
+                             etapa==="rem"?"#c084fc":"#94a3b8",
+                  borderRadius:6,transition:"width .6s"}}/>
+              </div>
+            </div>}
+          </div>
+
+          {/* Métricas */}
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:8,marginBottom:12}}>
+            {[{ico:"🧘",label:"FC Basal",val:basal??"--",unit:minutosSinicio<15?"bpm ⟳":"bpm",c:minutosSinicio<15?"#fbbf24":"#34d399"},
+              {ico:"〰️",label:"HRV",val:hrv??"--",unit:"ms",c:"#c084fc"},
+              {ico:"📖",label:"Lecturas",val:tickRef.current,unit:"total",c:"#38bdf8"}].map((m,i)=>(
+              <div key={i} style={{...card(),padding:"11px 6px",textAlign:"center"}}>
+                <div style={{fontSize:9,color:"#64748b",marginBottom:3}}>{m.ico} {m.label}</div>
+                <div style={{fontSize:20,fontWeight:800,color:m.c}}>{m.val}</div>
+                <div style={{fontSize:9,color:"#475569"}}>{m.unit}</div>
+              </div>
+            ))}
+          </div>
+
+          {/* Período de adaptación */}
+          {minutosSinicio<15&&fase==="monitoreando"&&<div style={{
+            background:"rgba(251,191,36,.06)",border:"1px solid rgba(251,191,36,.2)",
+            borderRadius:13,padding:"12px 14px",marginBottom:12,display:"flex",gap:10,alignItems:"center"}}>
+            <span style={{fontSize:20}}>⏳</span>
+            <div>
+              <div style={{fontSize:12,fontWeight:700,color:"#fbbf24"}}>
+                Adaptando FC basal — {15-minutosSinicio} min restantes
+              </div>
+              <div style={{fontSize:10,color:"#64748b",marginTop:2,lineHeight:1.4}}>
+                El basal se actualiza con cada lectura ({adaptBuf.current.length} acumuladas). La detección de sueño empieza cuando termine.
+              </div>
+            </div>
+          </div>}
+
+          {/* Gráfica FC */}
+          {histFC.length>2&&<div style={{...card(),padding:"12px 8px 8px",marginBottom:10}}>
+            <div style={{fontSize:10,color:"#34d399",paddingLeft:4,marginBottom:4}}>
+              ❤️ Frecuencia cardíaca en tiempo real · datos del reloj Huawei
+            </div>
+            <GraficaFC datos={histFC}/>
+          </div>}
+
+          {/* Historial etapas */}
+          {histEtapas.length>3&&<div style={{...card(),padding:"12px 12px 10px",marginBottom:14}}>
+            <div style={{fontSize:10,color:"#64748b",marginBottom:6}}>Historial de etapas de sueño</div>
+            <BarrasEtapas historial={histEtapas}/>
+            <div style={{display:"flex",justifyContent:"space-around",marginTop:8}}>
+              {Object.entries(ETAPAS).map(([k,v])=>(
+                <span key={k} style={{fontSize:9,color:v.color}}>{v.icon} {v.label.split(" ")[0]}</span>
+              ))}
+            </div>
+          </div>}
+
+          <button onClick={desconectar} style={{...boton("transparent"),border:"1px solid rgba(255,255,255,.08)",color:"#475569",fontSize:12}}>
+            ⏹ Detener y desconectar reloj
+          </button>
+        </>}
+      </div>}
+
+      {/* ════ TAB 1: ALARMA ════ */}
+      {tab===1&&<div style={{padding:"14px 13px 0"}} className="fdi">
+        <div style={{...card(),padding:18,marginBottom:14}}>
+          <h3 style={{margin:"0 0 14px",fontSize:14,fontWeight:700}}>⏰ Ventana de despertar</h3>
+          {[{label:"Hora estimada de dormir",val:horaDormir,set:setHoraDormir},
+            {label:"Empezar a despertar desde",val:inicioVentana,set:setInicioVentana},
+            {label:"Despertar a más tardar",val:finVentana,set:setFinVentana}].map((f,i)=>(
+            <div key={i} style={{marginBottom:12}}>
+              <label style={{fontSize:10,color:"#64748b",display:"block",marginBottom:4}}>{f.label}</label>
+              <input type="time" value={f.val} onChange={e=>f.set(e.target.value)}
+                style={{width:"100%",padding:"10px 12px",borderRadius:10,border:"1px solid rgba(255,255,255,.1)",
+                  background:"rgba(0,0,0,.35)",color:"#e2e8f0",fontSize:16,boxSizing:"border-box"}}/>
+            </div>
+          ))}
+        </div>
+
+        <div style={{background:"linear-gradient(135deg,rgba(79,70,229,.15),rgba(124,58,237,.1))",
+          border:"1.5px solid rgba(129,140,248,.25)",borderRadius:18,padding:18,textAlign:"center",marginBottom:14}}>
+          <div style={{fontSize:10,color:"#64748b",letterSpacing:2,textTransform:"uppercase"}}>Alarma óptima calculada</div>
+          <div style={{fontSize:44,fontWeight:900,color:"#a78bfa",margin:"4px 0",letterSpacing:-1}}>{alarmaOpt}</div>
+          <div style={{fontSize:11,color:"#475569"}}>Ciclos de 90 min contando 15 min para dormirse desde las {horaDormir}</div>
+        </div>
+
+        {/* Ciclos como botones seleccionables */}
+        <div style={{...card(),padding:14,marginBottom:14}}>
+          <div style={{fontSize:10,color:"#64748b",marginBottom:4}}>
+            Ciclos completos desde las {horaDormir} <span style={{color:"#475569"}}>(+15 min para dormirse)</span>
+          </div>
+          <div style={{fontSize:9,color:"#475569",marginBottom:8}}>
+            Toca un ciclo para usarlo como hora de despertar
+          </div>
+          <div style={{display:"flex",gap:6}}>
+            {[1,2,3,4,5,6].map(c=>{
+              const[sh,sm]=horaDormir.split(":").map(Number);
+              const m=(sh*60+sm+15+c*90)%1440;
+              const hh=String(Math.floor(m/60)).padStart(2,"0");
+              const mm=String(m%60).padStart(2,"0");
+              const selec=finVentana===`${hh}:${mm}`;
+              return<div key={c} onClick={()=>{
+                setFinVentana(`${hh}:${mm}`);
+                const ini=(m-30+1440)%1440;
+                setInicioVentana(`${String(Math.floor(ini/60)).padStart(2,"0")}:${String(ini%60).padStart(2,"0")}`);
+              }} style={{flex:1,background:selec?"rgba(129,140,248,.2)":"rgba(0,0,0,.3)",
+                borderRadius:10,padding:"8px 4px",textAlign:"center",cursor:"pointer",
+                border:`1px solid ${selec?"rgba(167,139,250,.7)":"rgba(255,255,255,.06)"}`,
+                boxShadow:selec?"0 0 12px rgba(129,140,248,.25)":"none",
+                transition:"all .2s"}}>
+                <div style={{fontSize:9,color:selec?"#a78bfa":"#475569"}}>#{c}</div>
+                <div style={{fontSize:12,fontWeight:800,color:selec?"#a78bfa":"#818cf8"}}>{hh}:{mm}</div>
+                {selec&&<div style={{fontSize:8,color:"#a78bfa",marginTop:2}}>✓</div>}
+              </div>;
+            })}
+          </div>
+        </div>
+
+        <button onClick={()=>{setAlarmaOn(v=>!v);iniciarAudio();}}
+          style={boton(alarmaOn?"linear-gradient(135deg,#059669,#10b981)":"linear-gradient(135deg,#4f46e5,#7c3aed)",
+                       alarmaOn?"0 4px 18px #10b98122":"0 4px 18px #6366f122")}>
+          {alarmaOn?"✅ Alarma activa — toca para desactivar":"🔔 Activar alarma inteligente"}
+        </button>
+
+        {/* ── SECCIÓN SIESTA ── */}
+        <div style={{...card({borderColor:"rgba(251,191,36,.2)"}),padding:16,marginTop:18}}>
+          <h3 style={{margin:"0 0 4px",fontSize:14,fontWeight:800,color:"#fbbf24"}}>☀️ Siesta</h3>
+          <p style={{fontSize:11,color:"#64748b",marginBottom:12,lineHeight:1.5}}>
+            Toca el cuadradito para configurar la alarma de siesta. Usa una ventana de 10 min para despertarte.
+          </p>
+          <div style={{display:"flex",gap:6}}>
+            {[{mins:35,label:"20 min",sub:"15 dormirse + 20 siesta"}].map((s,i)=>{
+              const[sh,sm]=horaDormir.split(":").map(Number);
+              const fin=(sh*60+sm+s.mins)%1440;
+              const hh=String(Math.floor(fin/60)).padStart(2,"0");
+              const mm=String(fin%60).padStart(2,"0");
+              const ini=(fin-10+1440)%1440;
+              const hhi=String(Math.floor(ini/60)).padStart(2,"0");
+              const mmi=String(ini%60).padStart(2,"0");
+              const selec=finVentana===`${hh}:${mm}`;
+              return<div key={i} onClick={()=>{
+                setFinVentana(`${hh}:${mm}`);
+                setInicioVentana(`${hhi}:${mmi}`);
+              }} style={{
+                flex:1,background:selec?"rgba(251,191,36,.15)":"rgba(0,0,0,.3)",
+                borderRadius:12,padding:"12px 8px",textAlign:"center",cursor:"pointer",
+                border:`1px solid ${selec?"rgba(251,191,36,.6)":"rgba(255,255,255,.07)"}`,
+                boxShadow:selec?"0 0 14px rgba(251,191,36,.2)":"none",
+                transition:"all .2s"}}>
+                <div style={{fontSize:10,color:selec?"#fbbf24":"#475569",marginBottom:4}}>⏱️ {s.label}</div>
+                <div style={{fontSize:20,fontWeight:900,color:selec?"#fbbf24":"#94a3b8"}}>{hh}:{mm}</div>
+                <div style={{fontSize:9,color:"#475569",marginTop:3}}>{s.sub}</div>
+                {selec&&<div style={{fontSize:9,color:"#fbbf24",marginTop:4}}>✓ seleccionado</div>}
+              </div>;
+            })}
+          </div>
+          <p style={{fontSize:10,color:"#475569",marginTop:10,lineHeight:1.5}}>
+            💡 La hora se calcula desde ahora mismo. Ventana de despertar: 10 min.
+          </p>
+        </div>
+      </div>}
+
+      {/* ════ TAB 2: RELOJ ════ */}
+      {tab===2&&<div style={{padding:"14px 13px 0"}} className="fdi">
+
+        {/* Estado de conexión */}
+        {(fase==="calibrando"||fase==="monitoreando"||fase==="reconectando")&&<div style={{
+          ...card({borderColor:fase==="reconectando"?"rgba(251,191,36,.3)":"rgba(52,211,153,.25)",
+                   background:fase==="reconectando"?"rgba(251,191,36,.06)":"rgba(5,150,105,.06)"}),
+          padding:16,marginBottom:14,display:"flex",alignItems:"center",justifyContent:"space-between"}}>
+          <div>
+            <div style={{fontSize:13,fontWeight:700,color:fase==="reconectando"?"#fbbf24":"#34d399"}}>
+              {fase==="reconectando"&&<span className="blink">🔄 Reconectando…</span>}
+              {fase==="calibrando"&&"📡 Calibrando…"}
+              {fase==="monitoreando"&&"✅ Conectado y monitoreando"}
+            </div>
+            <div style={{fontSize:11,color:"#64748b",marginTop:2}}>{nombreReloj}</div>
+          </div>
+          <button onClick={desconectar} style={{padding:"7px 12px",borderRadius:8,border:"1px solid rgba(255,255,255,.1)",
+            background:"transparent",color:"#64748b",fontSize:11,cursor:"pointer",fontFamily:"inherit"}}>Desconectar</button>
+        </div>}
+
+        {/* Preparación del reloj */}
+        {(fase==="idle"||fase==="error")&&<>
+          <div style={{...card({borderColor:"rgba(251,191,36,.25)",background:"rgba(251,191,36,.04)"}),padding:18,marginBottom:14}}>
+            <h3 style={{margin:"0 0 12px",fontSize:14,fontWeight:700,color:"#fbbf24"}}>
+              ⌚ Prepara tu Huawei Fit 4 Pro
+            </h3>
+            <p style={{fontSize:11,color:"#94a3b8",lineHeight:1.6,marginBottom:12}}>
+              Para que el reloj envíe datos de FC continuamente durante la noche, activa el <strong style={{color:"#e2e8f0"}}>monitoreo continuo de frecuencia cardíaca</strong>:
+            </p>
+            {[["En el reloj","Ve a Ajustes → Salud → Frec. cardíaca → Monitorización continua → Activar"],
+              ["O desde la app del teléfono","Huawei Health → Dispositivos → Fit 4 Pro → Ajustes → Frecuencia cardíaca → Continua"],
+              ["Cierra Huawei Health","Deslízala del multitarea y usa Forzar detención en Ajustes → Apps"],
+              ["Ten el reloj cerca","Menos de 1 metro al conectar"]].map(([t,d],i)=>(
+              <div key={i} style={{display:"flex",gap:10,marginBottom:10,alignItems:"flex-start"}}>
+                <div style={{minWidth:22,height:22,borderRadius:"50%",background:"rgba(251,191,36,.15)",
+                  border:"1px solid rgba(251,191,36,.3)",display:"flex",alignItems:"center",justifyContent:"center",
+                  fontSize:10,color:"#fbbf24",flexShrink:0,fontWeight:700}}>{i+1}</div>
+                <div>
+                  <div style={{fontSize:12,color:"#e2e8f0",fontWeight:600}}>{t}</div>
+                  <div style={{fontSize:11,color:"#64748b",marginTop:2,lineHeight:1.4}}>{d}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          {errMsg&&<div style={{...card({borderColor:"rgba(220,38,38,.3)",background:"rgba(220,38,38,.06)"}),
+            padding:14,marginBottom:14}}>
+            <div style={{fontSize:12,color:"#fca5a5",lineHeight:1.6}}>⚠️ {errMsg}</div>
+          </div>}
+
+          <button onClick={conectar}
+            style={boton("linear-gradient(135deg,#059669,#10b981)","0 4px 24px rgba(16,185,129,.28)")}>
+            🔗 Conectar Huawei Fit 4 Pro
+          </button>
+        </>}
+
+        {fase==="conectando"&&<div style={{...card(),padding:20,textAlign:"center"}}>
+          <div className="spn" style={{fontSize:44,marginBottom:12}}>⚙️</div>
+          <p style={{fontSize:13,color:"#64748b"}}>Selecciona tu reloj en el listado que aparece…</p>
+        </div>}
+
+        {/* Cómo funciona */}
+        <div style={{...card(),padding:16,marginTop:14}}>
+          <h4 style={{margin:"0 0 10px",fontSize:13,fontWeight:700,color:"#818cf8"}}>🔬 Cómo detecta las etapas</h4>
+          <p style={{fontSize:11,color:"#475569",lineHeight:1.6,marginBottom:10}}>
+            El reloj envía tu FC al teléfono. La app calcula la <strong style={{color:"#e2e8f0"}}>variabilidad cardíaca (HRV)</strong> y el % respecto a tu FC basal para detectar en qué etapa estás:
+          </p>
+          {Object.values(ETAPAS).map(e=>(
+            <div key={e.label} style={{display:"flex",gap:8,marginBottom:7,alignItems:"center"}}>
+              <span style={{color:e.color,fontSize:15,flexShrink:0}}>{e.icon}</span>
+              <span style={{color:e.color,fontWeight:600,fontSize:11,minWidth:105}}>{e.label}</span>
+              <span style={{color:"#475569",fontSize:10}}>{e.desc}</span>
+            </div>
+          ))}
+        </div>
+
+        {/* Instrucciones noche */}
+        <div style={{...card(),padding:16,marginTop:12}}>
+          <h4 style={{margin:"0 0 10px",fontSize:13,fontWeight:700,color:"#38bdf8"}}>🌙 La noche que lo uses</h4>
+          {["Configura tu ventana de despertar en ⚙️ Alarma",
+            "Toca 'Conectar Huawei Fit 4 Pro' y ponle nombre al reloj en el listado",
+            "Espera a que calibre (quédate quieto ~1 min)",
+            "Deja el teléfono cargando en la mesita — la pantalla se mantiene activa",
+            "La alarma suena en tu momento de sueño ligero dentro de tu ventana"].map((s,i)=>(
+            <div key={i} style={{display:"flex",gap:8,marginBottom:7,fontSize:12}}>
+              <span style={{color:"#38bdf8",flexShrink:0}}>→</span>
+              <span style={{color:"#94a3b8"}}>{s}</span>
+            </div>
+          ))}
+        </div>
+      </div>}
+
+      {/* ── MODAL ALARMA ── */}
+      {alarmaDisparada&&<div style={{position:"fixed",inset:0,background:"rgba(4,3,18,.94)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:999,padding:20}}>
+        <div className="fdi" style={{background:"linear-gradient(145deg,#140f4e,#05080f)",
+          border:"2px solid rgba(196,132,252,.35)",borderRadius:26,padding:32,textAlign:"center",maxWidth:300,width:"100%",
+          boxShadow:"0 24px 80px rgba(124,58,237,.4)"}}>
+          <div className="rng" style={{fontSize:52,marginBottom:10}}>🔔</div>
+          <BarrasSonido/>
+          <h2 style={{margin:"14px 0 6px",color:"#c084fc",fontSize:23,fontWeight:900}}>¡Momento ideal!</h2>
+          <div style={{fontSize:15,color:etaMeta.color,fontWeight:700,marginBottom:6}}>{etaMeta.icon} {etaMeta.label}</div>
+          {fcActual&&<div style={{fontSize:13,color:"#64748b",marginBottom:4}}>{fcActual} bpm · HRV {hrv??"-"} ms</div>}
+          <p style={{fontSize:12,color:"#64748b",lineHeight:1.65,marginBottom:22,marginTop:8}}>
+            Tu frecuencia cardíaca indica sueño ligero. Es el mejor momento para levantarte sin la sensación de aturdimiento 🌅
+          </p>
+          <button onClick={cerrarAlarma}
+            style={boton("linear-gradient(135deg,#7c3aed,#c084fc)","0 4px 24px rgba(196,132,252,.4)")}>
+            ✅ ¡Me despierto!
+          </button>
+        </div>
+      </div>}
+
+      {/* ── MODAL REPORTE ── */}
+      {reporte&&<div style={{position:"fixed",inset:0,background:"rgba(4,3,18,.94)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:999,padding:20}}>
+        <div className="fdi" style={{background:"linear-gradient(145deg,#04180c,#05080f)",
+          border:"2px solid rgba(52,211,153,.25)",borderRadius:26,padding:28,textAlign:"center",maxWidth:300,width:"100%"}}>
+          <div style={{fontSize:44,marginBottom:10}}>🌟</div>
+          <h2 style={{margin:"0 0 14px",color:"#34d399",fontSize:20,fontWeight:900}}>Reporte de sueño</h2>
+          <div style={{display:"grid",gap:8,marginBottom:18}}>
+            {[["Calidad",reporte.calidad],
+              ["Etapa al despertar",reporte.etapa],
+              ["Lecturas de FC",`${reporte.lecturas} datos`],
+              ["Fuente","⌚ Huawei Fit 4 Pro"]].map(([k,v],i)=>(
+              <div key={i} style={{display:"flex",justifyContent:"space-between",background:"rgba(255,255,255,.04)",borderRadius:9,padding:"9px 12px"}}>
+                <span style={{fontSize:11,color:"#64748b"}}>{k}</span>
+                <span style={{fontSize:11,fontWeight:700,color:"#e2e8f0"}}>{v}</span>
+              </div>
+            ))}
+          </div>
+          <button onClick={()=>setReporte(null)}
+            style={boton("linear-gradient(135deg,#059669,#34d399)")}>
+            🌞 ¡Buenos días!
+          </button>
+        </div>
+      </div>}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+
+<script>
+if('serviceWorker' in navigator){
+  window.addEventListener('load', function(){
+    navigator.serviceWorker.register('sw.js');
+  });
+}
+var _prompt = null;
+window.addEventListener('beforeinstallprompt', function(e){
+  e.preventDefault();
+  _prompt = e;
+  var btn = document.getElementById('btn-instalar');
+  if(btn) btn.style.display = 'flex';
+});
+window.addEventListener('appinstalled', function(){
+  var btn = document.getElementById('btn-instalar');
+  if(btn) btn.style.display = 'none';
+  _prompt = null;
+});
+function instalarApp(){
+  if(!_prompt) return;
+  _prompt.prompt();
+  _prompt.userChoice.then(function(r){
+    if(r.outcome === 'accepted') _prompt = null;
+  });
+}
+</script>
+<button id="btn-instalar" onclick="instalarApp()" style="display:none;position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:900;background:linear-gradient(135deg,#4f46e5,#7c3aed);color:#fff;border:none;border-radius:14px;padding:14px 28px;font-size:14px;font-weight:800;cursor:pointer;box-shadow:0 4px 24px rgba(99,102,241,.55);align-items:center;gap:8px;font-family:system-ui,sans-serif;white-space:nowrap;">
+  📲 Instalar app en el teléfono
+</button>
+</body>
+</html>
